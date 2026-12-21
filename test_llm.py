@@ -1,13 +1,76 @@
+#用于隐藏apikey的库的导入
 from dotenv import load_dotenv
 load_dotenv()
 import os
+#接入大模型的库
 from langchain.chat_models import init_chat_model
 from langchain.tools import tool
 from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import StateGraph, START, END, MessagesState
 from langgraph.prebuilt import ToolNode
-from langgraph.checkpoint.memory import InMemorySaver
+#接入数据库
+import pickle
+import redis
+from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
+from typing import Optional
 
+# ========== 0. 自定义极简Redis存档器（核心改造） ==========
+class SimpleRedisSaver(BaseCheckpointSaver):
+    """普通Redis版存档器，只用基础SET/GET，不需要JSON模块"""
+
+    def __init__(self, redis_conn: redis.Redis, prefix: str = "lg_checkpoint"):
+        super().__init__()
+        self.redis = redis_conn
+        self.prefix = prefix  # Redis key前缀，避免和其他数据冲突
+
+    def _get_checkpoint_key(self, thread_id: str) -> str:
+        """完整检查点的Redis key"""
+        return f"{self.prefix}:{thread_id}"
+
+    def _get_writes_key(self, thread_id: str, task_id: str) -> str:
+        """节点中间写入的Redis key"""
+        return f"{self.prefix}:writes:{thread_id}:{task_id}"
+
+    # 1. 保存完整检查点（每轮结束后调用）
+    def put(self, config, checkpoint, metadata, new_versions):
+        thread_id = config["configurable"]["thread_id"]
+        key = self._get_checkpoint_key(thread_id)
+        data = pickle.dumps({
+            "checkpoint": checkpoint,
+            "metadata": metadata
+        })
+        self.redis.set(key, data)
+
+    # 2. 读取完整检查点（每轮开始前调用）
+    def get_tuple(self, config) -> Optional[CheckpointTuple]:
+        thread_id = config["configurable"]["thread_id"]
+        key = self._get_checkpoint_key(thread_id)
+        data = self.redis.get(key)
+        if not data:
+            return None
+        loaded = pickle.loads(data)
+        return CheckpointTuple(
+            config=config,
+            checkpoint=loaded["checkpoint"],
+            metadata=loaded["metadata"]
+        )
+
+    # 3. 保存节点中间写入（每个节点执行完调用，解决本次报错）
+    def put_writes(self, config, writes, task_id):
+        thread_id = config["configurable"]["thread_id"]
+        key = self._get_writes_key(thread_id, task_id)
+        data = pickle.dumps(writes)
+        self.redis.set(key, data)
+
+    # 异步方法，后面接入FastAPI异步接口用
+    async def aput(self, config, checkpoint, metadata, new_versions):
+        self.put(config, checkpoint, metadata, new_versions)
+
+    async def aget_tuple(self, config) -> Optional[CheckpointTuple]:
+        return self.get_tuple(config)
+
+    async def aput_writes(self, config, writes, task_id):
+        self.put_writes(config, writes, task_id)
 
 # 1、初始化大模型，统一接口，兼容所有OpenAI格式的模型  替换成你自己的 api_key 和 base_url
 model = init_chat_model(
@@ -71,9 +134,12 @@ builder.add_conditional_edges("chat", should_continue)
 # 工具执行完，回到聊天节点，让模型根据结果组织语言回答
 builder.add_edge("tools", "chat")
 
-# ========== 6. 挂载记忆，编译运行 ==========
-memory = InMemorySaver()
-#把点连线，在图上组织起来
+# ========== 6. 挂载Redis持久化存档器 ==========
+# 连接本地Redis，参数和项目里的redis_client保持一致
+redis_conn = redis.Redis(host="127.0.0.1", port=6379, db=0)
+memory = SimpleRedisSaver(redis_conn)
+#存档器从内存换成Redis
+# 把点连线，在图上组织起来
 graph = builder.compile(checkpointer=memory)
 
 if __name__ == "__main__":
@@ -83,13 +149,15 @@ if __name__ == "__main__":
 
     config = {"configurable": {"thread_id": "test_user_001"}}
 
-    # 测试1：普通聊天，不用工具
-    print("=== 测试1：普通对话 ===")
-    r1 = graph.invoke(
-        {"messages": [("human", "你好，我叫小明")]},
-        config=config
-    )
-    print(r1["messages"][-1].content)
+
+    # --- 验证重启：第一次运行完注释上面这段，解开下面这段，重新运行脚本 ---
+    print("\n=== 重启后第二轮对话 ===")
+    r2 = graph.invoke(
+         {"messages": [("human", "我叫什么名字，今年多大？")]},
+         config=config
+     )
+    print(r2["messages"][-1].content)
+
 
     # 测试2：需要计算的问题，自动调用工具
     print("\n=== 测试2：加法计算 ===")
